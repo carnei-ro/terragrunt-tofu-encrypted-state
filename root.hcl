@@ -27,6 +27,34 @@ locals {
   iac_path  = path_relative_to_include()
 
   tf_state_name = sha256(format("%s/%s", local.iac_repo, local.iac_path))
+
+  # The secret half of the encryption config. It reaches tofu through the TF_ENCRYPTION
+  # environment variable (see "secrets_from_env" below) and is never written to a file.
+  tofu_encryption = <<-EOT
+    key_provider "pbkdf2" "key" {
+      passphrase = ${jsonencode(get_env("TOFU_STATE_ENCRYPTION_PASSPHRASE"))}
+    }
+  EOT
+}
+
+# ------------------------------------------------------------------------------
+# SECRETS
+# Passed to tofu as environment variables, so no generated file contains them:
+#   - TF_ENCRYPTION:    the key provider for state and plan encryption
+#   - TF_HTTP_PASSWORD: the GitLab token for the http backend
+# A tofu command that is not listed here fails with "undeclared key provider".
+# ------------------------------------------------------------------------------
+terraform {
+  extra_arguments "secrets_from_env" {
+    commands = [
+      "init", "validate", "plan", "apply", "destroy", "refresh", "output", "show", "import",
+      "state", "taint", "untaint", "console", "force-unlock", "graph", "providers", "test",
+    ]
+    env_vars = {
+      TF_ENCRYPTION    = local.tofu_encryption
+      TF_HTTP_PASSWORD = local.gitlab_password
+    }
+  }
 }
 
 # Copy the first .tool-versions file found in the directory hierarchy when blueprint has none,
@@ -60,16 +88,14 @@ generate "gitlab_secrets" {
   EOF
 }
 
+# The non-secret half of the encryption config. key_provider.pbkdf2.key is declared in
+# TF_ENCRYPTION, so tofu errors out instead of writing plaintext when the variable is missing.
 generate "encryption" {
   path = "_encryption.tofu"
   if_exists = "overwrite_terragrunt"
   contents = <<-EOF
   terraform {
     encryption {
-      key_provider "pbkdf2" "key" {
-        passphrase = "${get_env("TOFU_STATE_ENCRYPTION_PASSPHRASE")}"
-      }
-
       method "aes_gcm" "aes" {
         keys = key_provider.pbkdf2.key
       }
@@ -89,7 +115,7 @@ generate "encryption" {
   EOF
 }
 
-# Generate the Backend config
+# Generate the Backend config (the password comes from TF_HTTP_PASSWORD)
 generate "backend" {
   path      = "_backend.tofu"
   if_exists = "overwrite_terragrunt"
@@ -100,7 +126,6 @@ generate "backend" {
         lock_address   = "${format("https://gitlab.com/api/v4/projects/%s/terraform/state/%s/lock", local.gitlab_project_id, local.tf_state_name)}"
         unlock_address = "${format("https://gitlab.com/api/v4/projects/%s/terraform/state/%s/lock", local.gitlab_project_id, local.tf_state_name)}"
         username       = "${local.gitlab_username}"
-        password       = "${local.gitlab_password}"
         lock_method    = "POST"
         unlock_method  = "DELETE"
         retry_wait_min = "5"
